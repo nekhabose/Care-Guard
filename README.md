@@ -124,15 +124,17 @@ For a 300-bed hospital with 15% CHF readmission rate:
 
 ```bash
 # 1. Clone and install
-git clone https://github.com/your-org/careguard
-cd careguard/backend
+git clone https://github.com/nekhabose/Care-Guard.git
+cd Care-Guard/backend
+python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
 # 2. Configure environment
 cp .env.example .env
 # Fill in required values — see config.py for full list
 
-# 3. Run database migrations
+# 3. Create the database (must match DATABASE_URL) and apply migrations
+createdb -h localhost -U postgres careguard
 alembic upgrade head
 
 # 4. Start the API
@@ -142,23 +144,45 @@ uvicorn main:app --reload --port 8000
 celery -A tasks.celery_app worker --loglevel=info
 ```
 
+Run steps 2 to 5 from `backend/`. The tests need only step 1: no database, `.env` or API keys.
+
 ### Running Tests
+
+From the repository root, with the virtual environment active:
 
 ```bash
 pytest tests/ -v --cov=backend --cov-report=term-missing
 ```
+
+CI runs the same tests on Python 3.12 and 3.13, and checks that the migrations build a schema matching the models.
+
+### Database Migrations
+
+Alembic owns the schema. The API does not create tables at startup, so run `alembic upgrade head` before starting it and again whenever you deploy new migrations.
+
+After changing a model in `backend/models/db/`, run these from `backend/`:
+
+```bash
+alembic revision --autogenerate -m "describe change"   # then review the generated file
+alembic upgrade head
+alembic check                                          # fails if models and migrations differ
+```
+
+A database whose tables were created by an earlier version of the API needs no special handling. The first migration skips tables that already exist, so `alembic upgrade head` is enough.
 
 ---
 
 ## Project Structure
 
 ```
-careguard/
+Care-Guard/
+├── .github/workflows/        # CI: tests and migration checks
 ├── backend/
 │   ├── main.py               # FastAPI app entrypoint
 │   ├── config.py             # All settings (pydantic-settings)
 │   ├── database.py           # Async SQLAlchemy engine
 │   ├── exceptions.py         # Domain exception hierarchy
+│   ├── alembic/              # Database migrations
 │   ├── agent/                # Claude agent, tools, protocols
 │   ├── api/                  # Routes, middleware, DI providers
 │   ├── fhir/                 # Epic FHIR client and parser
@@ -167,9 +191,6 @@ careguard/
 │   ├── services/             # Business logic layer
 │   └── tasks/                # Celery async tasks
 ├── tests/                    # Pytest test suite
-├── Idea.md                   # Healthcare AI agent research & ideas
-├── plan.md                   # Detailed implementation plan
-├── CLAUDE.md                 # Developer guide for this codebase
 └── README.md                 # This file
 ```
 
@@ -217,7 +238,7 @@ Add a method to the relevant `*Repository` class. Never write raw SQL in service
 
 ## Roadmap
 
-- [ ] Alembic database migrations
+- [x] Alembic database migrations
 - [ ] SMS fallback when call goes unanswered
 - [ ] Epic SMART on FHIR launch (embed dashboard in EHR chart)
 - [ ] Epic In-Basket alert on escalation
