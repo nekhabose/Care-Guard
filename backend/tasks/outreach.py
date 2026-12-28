@@ -83,7 +83,7 @@ async def _initiate(session_id: str, patient_id: str) -> None:
         to=patient_phone,
         from_=settings.twilio_phone_number,
         url=f"{settings.base_url}/twilio/twiml?session_id={session_id}",
-        status_callback=f"{settings.base_url}/twilio/status",
+        status_callback=f"{settings.base_url}/twilio/status?session_id={session_id}",
         record=True,
     )
     logger.info("Call initiated session_id=%s twilio_sid=%s", session_id, call.sid)
