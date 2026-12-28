@@ -8,10 +8,15 @@ import uuid
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import FormData
 from twilio.twiml.voice_response import Connect, VoiceResponse
 
 from api.deps import get_db, get_notifier_dep
-from config import get_settings
+from api.twilio_security import (
+    conversation_url,
+    verified_twilio_form,
+    verify_twilio_handshake,
+)
 from repositories.discharge import DischargeRepository
 from repositories.patient import PatientRepository
 from repositories.session import SessionRepository
@@ -19,17 +24,26 @@ from services.notification import BaseNotifier
 from services.outreach import OutreachService
 
 logger = logging.getLogger(__name__)
-settings = get_settings()
 router = APIRouter(prefix="/twilio", tags=["twilio"])
 
+# Twilio's final call statuses, mapped to OutreachSession.status.
+FINAL_CALL_STATUSES = {
+    "completed": "completed",
+    "busy": "no_answer",
+    "no-answer": "no_answer",
+    "failed": "failed",
+    "canceled": "failed",
+}
+PROGRESS_CALL_STATUSES = {"queued", "initiated", "ringing", "in-progress"}
 
-@router.post("/twiml")
+
+@router.post("/twiml", dependencies=[Depends(verified_twilio_form)])
 async def twiml_response(session_id: str):
     """Return TwiML that connects the call to our ConversationRelay WebSocket."""
     response = VoiceResponse()
     connect = Connect()
     connect.conversation_relay(
-        url=f"wss://{settings.domain}/twilio/ws/{session_id}",
+        url=conversation_url(session_id),
         welcome_greeting="Please hold for just a moment.",
         language="en-US",
         voice="en-US-Journey-F",
@@ -41,31 +55,42 @@ async def twiml_response(session_id: str):
 
 @router.post("/status")
 async def call_status_callback(
-    request_data: dict,
+    session_id: uuid.UUID | None = None,
+    form: FormData = Depends(verified_twilio_form),
     db: AsyncSession = Depends(get_db),
 ):
-    """Twilio status callback — update session status when call ends."""
-    call_sid = request_data.get("CallSid")
-    call_status = request_data.get("CallStatus")
+    """
+    Twilio status callback — record how the call ended.
+
+    Only final statuses change the session. Twilio does not guarantee delivery
+    order, so a late progress event must not overwrite a recorded outcome; the
+    WebSocket handler is what marks a session in_progress.
+    """
+    call_sid = form.get("CallSid")
+    call_status = form.get("CallStatus")
     if not call_sid:
         return {"ok": True}
 
+    outcome = FINAL_CALL_STATUSES.get(call_status)
+    if outcome is None:
+        if call_status not in PROGRESS_CALL_STATUSES:
+            logger.warning("Ignored unrecognised Twilio call status session_id=%s", session_id)
+        return {"ok": True}
+
     session_repo = SessionRepository(db)
-    session = await session_repo.get_by_twilio_sid(call_sid)
+    # An unanswered call never opens the WebSocket, so its session has no call
+    # SID yet and can only be found by the session_id in the callback URL.
+    if session_id:
+        session = await session_repo.get(session_id)
+    else:
+        session = await session_repo.get_by_twilio_sid(call_sid)
     if session:
-        status_map = {
-            "completed": "completed",
-            "no-answer": "no_answer",
-            "busy": "no_answer",
-            "failed": "failed",
-        }
-        mapped = status_map.get(call_status, "completed")
-        await session_repo.update(session, status=mapped)
+        await session_repo.update(session, status=outcome, twilio_call_sid=call_sid)
 
     return {"ok": True}
 
 
-@router.websocket("/ws/{session_id}")
+@router.websocket("/ws/{session_id}", dependencies=[Depends(verify_twilio_handshake)])
 async def conversation_websocket(
     websocket: WebSocket,
     session_id: str,
@@ -103,9 +128,9 @@ async def conversation_websocket(
 
     outreach_service = OutreachService(db=db, notifier=notifier, send_to_call_fn=send_to_call)
 
-    # Get the call SID from the initial Twilio message
+    # ConversationRelay's first message is "setup", with callSid at the top level
     initial_data = await websocket.receive_json()
-    call_sid = initial_data.get("start", {}).get("callSid", "")
+    call_sid = initial_data.get("callSid", "")
 
     agent = await outreach_service.start_call(
         session_id=session_uuid,
